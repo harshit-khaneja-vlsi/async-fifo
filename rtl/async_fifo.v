@@ -1,10 +1,14 @@
-// Asynchronous FIFO: Gray-code pointers, 2-flop synchronisers.
-// Parameterised width/depth (depth must be power of 2).
+// Top module of async FIFO. Just connects all the small blocks.
+// I split it like this so each part is easy to understand on its own:
+//   fifo_mem    - the actual memory
+//   wptr_full   - write pointer + full flag
+//   rptr_empty  - read pointer + empty flag
+//   sync_2ff    - 2 flop synchroniser (used both sides)
 `timescale 1ns/1ps
 module async_fifo #(
     parameter DATA_W = 32,
     parameter DEPTH  = 16,
-    parameter ADDR_W = 4   // log2(DEPTH)
+    parameter ADDR_W = 4   // log2(DEPTH), depth should be power of 2
 )(
     input  wire              wr_clk,
     input  wire              wr_rst_n,
@@ -14,57 +18,37 @@ module async_fifo #(
     input  wire              rd_clk,
     input  wire              rd_rst_n,
     input  wire              rd_en,
-    output reg  [DATA_W-1:0] rd_data,
+    output wire [DATA_W-1:0] rd_data,
     output wire              rd_empty
 );
-    reg [DATA_W-1:0] mem [0:DEPTH-1];
-    reg [ADDR_W:0] wr_ptr_bin, wr_ptr_gray;
-    reg [ADDR_W:0] rd_ptr_bin, rd_ptr_gray;
-    reg [ADDR_W:0] wr_gray_sync1, wr_gray_sync2; // into rd domain
-    reg [ADDR_W:0] rd_gray_sync1, rd_gray_sync2; // into wr domain
+    wire [ADDR_W-1:0] wr_addr, rd_addr;
+    wire [ADDR_W:0]   wr_ptr_gray, rd_ptr_gray;
+    wire [ADDR_W:0]   wr_gray_sync, rd_gray_sync;
 
-    wire [ADDR_W:0] wr_ptr_bin_next  = wr_ptr_bin + ((wr_en && !wr_full) ? 1 : 0);
-    wire [ADDR_W:0] wr_ptr_gray_next = (wr_ptr_bin_next >> 1) ^ wr_ptr_bin_next;
-    wire [ADDR_W:0] rd_ptr_bin_next  = rd_ptr_bin + ((rd_en && !rd_empty) ? 1 : 0);
-    wire [ADDR_W:0] rd_ptr_gray_next = (rd_ptr_bin_next >> 1) ^ rd_ptr_bin_next;
+    fifo_mem #(.DATA_W(DATA_W), .DEPTH(DEPTH), .ADDR_W(ADDR_W)) u_mem (
+        .wr_clk(wr_clk), .wr_en(wr_en && !wr_full),
+        .wr_addr(wr_addr), .wr_data(wr_data),
+        .rd_clk(rd_clk), .rd_rst_n(rd_rst_n),
+        .rd_en(rd_en && !rd_empty), .rd_addr(rd_addr),
+        .rd_data(rd_data));
 
-    // Registered flags (Cummings style): full when next wr gray ==
-    // synced rd gray with top two bits inverted; empty when next rd
-    // gray catches synced wr gray.
-    reg wr_full_r, rd_empty_r;
-    assign wr_full = wr_full_r;
-    assign rd_empty = rd_empty_r;
-    wire wr_full_next = (wr_ptr_gray_next ==
-                       {~rd_gray_sync2[ADDR_W:ADDR_W-1], rd_gray_sync2[ADDR_W-2:0]});
-    wire rd_empty_next = (rd_ptr_gray_next == wr_gray_sync2);
+    wptr_full #(.ADDR_W(ADDR_W)) u_wptr (
+        .wr_clk(wr_clk), .wr_rst_n(wr_rst_n), .wr_en(wr_en),
+        .rd_ptr_gray_sync(rd_gray_sync),
+        .wr_addr(wr_addr), .wr_ptr_gray(wr_ptr_gray), .wr_full(wr_full));
 
-    always @(posedge wr_clk or negedge wr_rst_n) begin
-        if (!wr_rst_n) begin
-            wr_ptr_bin <= 0; wr_ptr_gray <= 0; wr_full_r <= 0;
-            rd_gray_sync1 <= 0; rd_gray_sync2 <= 0;
-        end else begin
-            wr_ptr_bin  <= wr_ptr_bin_next;
-            wr_ptr_gray <= wr_ptr_gray_next;
-            wr_full_r   <= wr_full_next;
-            rd_gray_sync1 <= rd_ptr_gray;
-            rd_gray_sync2 <= rd_gray_sync1;
-            if (wr_en && !wr_full)
-                mem[wr_ptr_bin[ADDR_W-1:0]] <= wr_data;
-        end
-    end
+    rptr_empty #(.ADDR_W(ADDR_W)) u_rptr (
+        .rd_clk(rd_clk), .rd_rst_n(rd_rst_n), .rd_en(rd_en),
+        .wr_ptr_gray_sync(wr_gray_sync),
+        .rd_addr(rd_addr), .rd_ptr_gray(rd_ptr_gray), .rd_empty(rd_empty));
 
-    always @(posedge rd_clk or negedge rd_rst_n) begin
-        if (!rd_rst_n) begin
-            rd_ptr_bin <= 0; rd_ptr_gray <= 0; rd_data <= 0; rd_empty_r <= 1;
-            wr_gray_sync1 <= 0; wr_gray_sync2 <= 0;
-        end else begin
-            rd_ptr_bin  <= rd_ptr_bin_next;
-            rd_ptr_gray <= rd_ptr_gray_next;
-            rd_empty_r  <= rd_empty_next;
-            wr_gray_sync1 <= wr_ptr_gray;
-            wr_gray_sync2 <= wr_gray_sync1;
-            if (rd_en && !rd_empty)
-                rd_data <= mem[rd_ptr_bin[ADDR_W-1:0]];
-        end
-    end
+    // write pointer going to read side
+    sync_2ff #(.WIDTH(ADDR_W+1)) u_sync_w2r (
+        .clk(rd_clk), .rst_n(rd_rst_n),
+        .d_in(wr_ptr_gray), .d_out(wr_gray_sync));
+
+    // read pointer going to write side
+    sync_2ff #(.WIDTH(ADDR_W+1)) u_sync_r2w (
+        .clk(wr_clk), .rst_n(wr_rst_n),
+        .d_in(rd_ptr_gray), .d_out(rd_gray_sync));
 endmodule
